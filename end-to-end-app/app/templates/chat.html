@@ -1,0 +1,328 @@
+{% extends 'base.html' %}
+{% block title %}Chat - Flask Chat{% endblock %}
+{% block content %}
+<div class="min-h-screen">
+  <div class="flex h-screen">
+    <div class="w-1/3 bg-white border-r flex flex-col">
+      <div class="p-4 border-b">
+        <input id="search" placeholder="Search users" class="w-full border rounded p-2" />
+      </div>
+      <div id="users" class="overflow-y-auto flex-1">
+        {% for u in users %}
+        <div class="p-3 hover:bg-gray-100 cursor-pointer flex items-center gap-2 user-item" data-user-id="{{ u.id }}" data-username="{{ u.username }}">
+          <div class="relative">
+            <img src="{{ u.profile_pic or 'https://api.dicebear.com/9.x/initials/svg?seed=' + u.username }}" class="w-8 h-8 rounded-full" />
+            <span class="status-dot absolute -bottom-1 -right-1 w-3 h-3 rounded-full border border-white bg-gray-400" data-user-id="{{ u.id }}"></span>
+          </div>
+          <div>
+            <div class="font-medium">{{ u.username }}</div>
+            <div class="text-xs text-gray-500 last-seen" data-user-id="{{ u.id }}"></div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="flex-1 flex flex-col">
+      <div class="p-4 border-b flex items-center justify-between">
+        <div class="flex items-center gap-3">
+          <img id="activeAvatar" class="w-8 h-8 rounded-full hidden" />
+          <div>
+            <div id="activeUser" class="font-semibold text-lg"></div>
+            <div id="activeSub" class="text-sm text-gray-500 h-5"></div>
+          </div>
+        </div>
+        <div class="relative">
+          <button id="profileBtn" class="flex items-center gap-2">
+            <img src="{{ current_user.profile_pic or 'https://api.dicebear.com/9.x/initials/svg?seed=' + current_user.username }}" class="w-8 h-8 rounded-full" />
+            <span>{{ current_user.username }}</span>
+          </button>
+          <div id="dropdown" class="hidden absolute right-0 mt-2 bg-white border rounded shadow">
+            <a href="{{ url_for('auth.logout') }}" class="block px-4 py-2 hover:bg-gray-100">Logout</a>
+          </div>
+        </div>
+      </div>
+      <div id="messages" class="flex-1 overflow-y-auto p-4 space-y-2 bg-gray-50"></div>
+      <div id="composer" class="p-4 border-t flex gap-2 hidden">
+        <input id="messageInput" class="flex-1 border rounded p-2" placeholder="Type a message..." />
+        <button id="sendBtn" class="bg-blue-600 text-white px-4 rounded">Send</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<script src="{{ url_for('static', filename='js/signal-protocol.js') }}"></script>
+<script>
+  const socket = io();
+  let activeUserId = null;
+  const messagesEl = document.getElementById('messages');
+  const activeSubEl = document.getElementById('activeSub');
+  const activeUserEl = document.getElementById('activeUser');
+  const activeAvatarEl = document.getElementById('activeAvatar');
+  const inputEl = document.getElementById('messageInput');
+  const usersContainer = document.getElementById('users');
+  let typingTimeoutId = null;
+  
+  // Signal Protocol setup
+  let currentUserKeyBundle = null;
+  window.currentUserId = {{ current_user.id }};
+
+  function setActive(userId, username, profile_pic) {
+    activeUserId = userId;
+    activeUserEl.textContent = username;
+    const avatar = profile_pic || ('https://api.dicebear.com/9.x/initials/svg?seed=' + username);
+    activeAvatarEl.src = avatar;
+    activeAvatarEl.classList.remove('hidden');
+    activeSubEl.textContent = '';
+    messagesEl.innerHTML = '';
+    document.getElementById('composer').classList.remove('hidden');
+    // no shared room join/leave to avoid duplicate events
+    fetch(`/api/messages/${userId}`).then(r=>r.json()).then(msgs => {
+      msgs.forEach(addMessage);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    });
+  }
+
+  async function addMessage(m) {
+    const mine = {{ current_user.id }} === m.sender_id;
+    const wrapper = document.createElement('div');
+    wrapper.className = `w-full flex ${mine ? 'justify-end' : 'justify-start'}`;
+
+    const row = document.createElement('div');
+    row.className = `inline-flex items-end gap-2 max-w-full`;
+
+    const bubble = document.createElement('div');
+    bubble.className = `${mine? 'bg-blue-600 text-white':'bg-white text-gray-900'} inline-block px-3 py-2 rounded-2xl shadow whitespace-pre-wrap break-words max-w-[85%] sm:max-w-[75%] md:max-w-[65%] leading-snug`;
+
+    const text = document.createElement('div');
+    
+    // Handle Signal Protocol encrypted messages
+    if (m.encrypted_content && m.nonce) {
+      try {
+        if (mine) {
+          // For sent messages, decrypt as well (no plaintext stored)
+          const decryptedMessage = await window.signalClient.decryptMessage(
+            { encrypted_data: m.encrypted_content, nonce: m.nonce }, 
+            m.receiver_id
+          );
+          text.textContent = decryptedMessage;
+        } else {
+          // For received messages, decrypt using Signal Protocol
+          const decryptedMessage = await window.signalClient.decryptMessage(
+            { encrypted_data: m.encrypted_content, nonce: m.nonce }, 
+            m.sender_id
+          );
+          text.textContent = decryptedMessage;
+        }
+      } catch (error) {
+        console.error('Signal Protocol decryption failed:', error);
+        text.textContent = '[Unable to decrypt message]';
+        text.className = 'text-red-500 italic';
+      }
+    } else {
+      // No encrypted payload
+      text.textContent = '[No message content]';
+    }
+
+    const t = new Date(m.timestamp);
+    const timeText = isNaN(t.getTime()) ? '' : t.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const meta = document.createElement('div');
+    meta.className = `text-[10px] text-gray-400`;
+    meta.textContent = timeText;
+
+    // Order per side: for my messages (right), show timestamp on the left of bubble;
+    // for received (left), show timestamp on the right of bubble
+    if (mine) {
+      row.appendChild(meta);
+      row.appendChild(bubble);
+    } else {
+      row.appendChild(bubble);
+      row.appendChild(meta);
+    }
+    bubble.appendChild(text);
+    wrapper.appendChild(row);
+    messagesEl.appendChild(wrapper);
+  }
+
+  document.querySelectorAll('.user-item').forEach(el => {
+    el.addEventListener('click', () => setActive(parseInt(el.dataset.userId), el.dataset.username, el.dataset.profilePic));
+  });
+
+  // Do not auto-select; user chooses who to chat with
+
+  document.getElementById('sendBtn').addEventListener('click', async () => {
+    const text = inputEl.value.trim();
+    if (!text || !activeUserId) return;
+    
+    // Client-side encrypt with Signal client before sending
+    let encrypted;
+    try {
+      encrypted = await window.signalClient.encryptMessage(text, activeUserId);
+    } catch (e) {
+      console.error('Encryption failed', e);
+      return;
+    }
+    if (!encrypted || !encrypted.encrypted_data || !encrypted.nonce) return;
+    socket.emit('send_message', { 
+      receiver_id: activeUserId, 
+      encrypted_content: encrypted.encrypted_data,
+      nonce: encrypted.nonce,
+      algorithm: encrypted.algorithm
+    });
+    inputEl.value = '';
+  });
+
+  inputEl.addEventListener('keydown', async (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      const text = inputEl.value.trim();
+      if (!text || !activeUserId) return;
+      // Client-side encrypt with Signal client before sending
+      let encrypted;
+      try {
+        encrypted = await window.signalClient.encryptMessage(text, activeUserId);
+      } catch (e) {
+        console.error('Encryption failed', e);
+        return;
+      }
+      if (!encrypted || !encrypted.encrypted_data || !encrypted.nonce) return;
+      socket.emit('send_message', { 
+        receiver_id: activeUserId, 
+        encrypted_content: encrypted.encrypted_data,
+        nonce: encrypted.nonce,
+        algorithm: encrypted.algorithm
+      });
+      inputEl.value = '';
+    }
+  });
+
+  inputEl.addEventListener('input', () => {
+    if (!activeUserId) return;
+    socket.emit('typing', { other_user_id: activeUserId, is_typing: inputEl.value.length>0 });
+  });
+
+  socket.on('new_message', (m) => {
+    if (m.sender_id === activeUserId || m.receiver_id === activeUserId) {
+      addMessage(m);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+  });
+
+  socket.on('typing', (data) => {
+    if (data.user_id !== activeUserId) return;
+    if (data.is_typing) {
+      activeSubEl.textContent = 'typing...';
+      if (typingTimeoutId) clearTimeout(typingTimeoutId);
+      typingTimeoutId = setTimeout(() => {
+        // auto-clear typing after 3s if no update
+        if (activeSubEl.textContent === 'typing...') activeSubEl.textContent = '';
+      }, 3000);
+    } else {
+      activeSubEl.textContent = '';
+      if (typingTimeoutId) clearTimeout(typingTimeoutId);
+    }
+  });
+
+  socket.on('presence_update', (p) => {
+    const dot = document.querySelector(`.status-dot[data-user-id='${p.user_id}']`);
+    const lastSeen = document.querySelector(`.last-seen[data-user-id='${p.user_id}']`);
+    if (dot) {
+      if (p.status === 'online') {
+        dot.classList.remove('bg-gray-400');
+        dot.classList.add('bg-green-500');
+        if (lastSeen) lastSeen.textContent = 'online';
+        if (activeUserId === p.user_id) activeSubEl.textContent = 'online';
+      } else {
+        dot.classList.remove('bg-green-500');
+        dot.classList.add('bg-gray-400');
+        if (lastSeen && p.last_seen) lastSeen.textContent = new Date(p.last_seen).toLocaleString();
+        if (activeUserId === p.user_id && p.last_seen) activeSubEl.textContent = new Date(p.last_seen).toLocaleString();
+      }
+    }
+  });
+
+  document.getElementById('profileBtn').addEventListener('click', () => {
+    document.getElementById('dropdown').classList.toggle('hidden');
+  });
+
+  // Search
+  const searchEl = document.getElementById('search');
+  function renderUserItem(u) {
+    const item = document.createElement('div');
+    item.className = 'p-3 hover:bg-gray-100 cursor-pointer flex items-center gap-2 user-item';
+    item.dataset.userId = u.id;
+    item.dataset.username = u.username;
+    item.dataset.profilePic = u.profile_pic || '';
+    item.innerHTML = `
+      <div class='relative'>
+        <img src='${u.profile_pic || 'https://api.dicebear.com/9.x/initials/svg?seed=' + u.username}' class='w-8 h-8 rounded-full' />
+        <span class='status-dot absolute -bottom-1 -right-1 w-3 h-3 rounded-full border border-white ${u.online ? 'bg-green-500' : 'bg-gray-400'}' data-user-id='${u.id}'></span>
+      </div>
+      <div>
+        <div class='font-medium'>${u.username}</div>
+        <div class='text-xs text-gray-500 last-seen' data-user-id='${u.id}'>${u.online ? 'online' : (u.last_seen ? new Date(u.last_seen).toLocaleString() : '')}</div>
+      </div>`;
+    item.addEventListener('click', () => setActive(u.id, u.username, u.profile_pic));
+    return item;
+  }
+
+  // Initialize Signal Protocol
+  async function initSignalProtocol() {
+    try {
+      // Fetch current user's public bundle only (no private material in templates)
+      const response = await fetch('/api/user/{{ current_user.id }}/key_bundle');
+      const userData = await response.json();
+      currentUserKeyBundle = {
+        identity_public: userData.identity_public,
+        signed_prekey_public: userData.signed_prekey_public,
+        one_time_prekey_public: userData.one_time_prekey_public
+      };
+      await window.signalClient.init(currentUserKeyBundle);
+      console.log('Signal Protocol initialized (public-only on server)');
+    } catch (error) {
+      console.error('Failed to initialize Signal Protocol:', error);
+    }
+  }
+
+  // Initial presence hydrate
+  fetch('/api/users').then(r=>r.json()).then(list => {
+    // update existing rendered items
+    list.forEach(u => {
+      const dot = document.querySelector(`.status-dot[data-user-id='${u.id}']`);
+      const lastSeen = document.querySelector(`.last-seen[data-user-id='${u.id}']`);
+      if (dot) {
+        dot.classList.toggle('bg-green-500', !!u.online);
+        dot.classList.toggle('bg-gray-400', !u.online);
+      }
+      if (lastSeen) {
+        lastSeen.textContent = u.online ? 'online' : (u.last_seen ? new Date(u.last_seen).toLocaleString() : '');
+      }
+      if (activeUserId === u.id) {
+        activeSubEl.textContent = u.online ? 'online' : (u.last_seen ? new Date(u.last_seen).toLocaleString() : '');
+      }
+      
+      // Store user's key bundle for Signal Protocol
+      if (u.identity_public) {
+        const keyBundle = {
+          identity_public: u.identity_public,
+          signed_prekey_public: u.signed_prekey_public,
+          one_time_prekey_public: u.one_time_prekey_public
+        };
+        window.signalClient.addUserKeyBundle(u.id, keyBundle);
+      }
+    });
+  });
+
+  // Initialize Signal Protocol on page load
+  initSignalProtocol();
+
+  searchEl.addEventListener('input', () => {
+    const q = searchEl.value.trim();
+    fetch(`/api/users?q=${encodeURIComponent(q)}`).then(r=>r.json()).then(users => {
+      usersContainer.innerHTML = '';
+      users.forEach(u => usersContainer.appendChild(renderUserItem(u)));
+    });
+  });
+</script>
+{% endblock %}
