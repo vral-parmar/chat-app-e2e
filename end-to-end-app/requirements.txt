@@ -3,7 +3,7 @@ flask-sqlalchemy==3.1.1
 flask-login==0.6.3
 flask-socketio==5.4.1
 python-socketio[client]==5.11.4
-eventlet==0.36.1
+eventlet==0.40.3
 bcrypt==4.2.0
 email-validator==2.2.0
 itsdangerous==2.2.0
